@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""
+sentiment_pipeline.py
+
+End-to-end sentiment analysis pipeline:
+ - optional: extract text from provided PDFs into CSV
+ - preprocess text (cleaning, tokenization, negation handling)
+ - baseline model: TF-IDF + LinearSVC (SVM)
+ - evaluation (accuracy, precision, recall, F1)
+ - optional template for fine-tuning a transformer (Hugging Face)
+
+Dependencies:
+    pip install -U scikit-learn pandas numpy nltk joblib tqdm
+Optional (for PDF extraction):
+    pip install PyPDF2
+Optional (transformer finetune):
+    pip install transformers datasets accelerate evaluate sentencepiece
+"""
+
+from typing import List, Tuple, Optional
+import re
+import os
+import json
+import random
+import joblib
+from pathlib import Path
+from dataclasses import dataclass
+
+import numpy as np
+import pandas as pd
+
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.svm import LinearSVC
+from sklearn.pipeline import Pipeline
+from sklearn.model_selection import train_test_split, GridSearchCV
+from sklearn.metrics import classification_report, confusion_matrix, accuracy_score
+
+# For preprocessing
+import nltk
+from nltk.corpus import stopwords
+from nltk.tokenize import word_tokenize
+
+# Ensure required NLTK data (run once)
+nltk.download('punkt', quiet=True)
+nltk.download('stopwords', quiet=True)
+
+
+# ---------- Optional: PDF extraction helpers ----------
+def extract_text_from_pdf(path: str) -> str:
+    """
+    Extracts plaintext from a PDF file. Requires PyPDF2.
+    Return empty string if PyPDF2 isn't installed or extraction fails.
+    """
+    try:
+        import PyPDF2
+    except Exception as e:
+        print("PyPDF2 not installed — install with `pip install PyPDF2` to extract PDF text.")
+        return ""
+
+    try:
+        reader = PyPDF2.PdfReader(path)
+        pages = []
+        for p in reader.pages:
+            pages.append(p.extract_text() or "")
+        return "\n".join(pages)
+    except Exception as e:
+        print(f"Failed to read PDF {path}: {e}")
+        return ""
+
+
+def build_dataset_from_pdfs(pdf_paths: List[str], out_csv: str = "pdf_corpus.csv"):
+    """
+    Simple function to extract text from each PDF and save into a CSV.
+    The CSV will have columns: source_file, text
+    (No labels — you'll need to label or use heuristics to generate labels.)
+    """
+    rows = []
+    for p in pdf_paths:
+        print(f"Extracting: {p}")
+        text = extract_text_from_pdf(p)
+        if text:
+            rows.append({"source_file": p, "text": text})
+    if rows:
+        df = pd.DataFrame(rows)
+        df.to_csv(out_csv, index=False)
+        print(f"Saved extracted text to {out_csv}")
+    else:
+        print("No text extracted. Check PyPDF2 or file paths.")
+
+
+# ---------- Text preprocessing ----------
+STOPWORDS = set(stopwords.words("english"))
+
+NEGATION_TOKENS = {"no", "not", "never", "n't", "cannot", "neither", "nor"}
+
+
+def simple_clean_text(text: str) -> str:
+    """
+    Basic cleaning pipeline:
+    - lowercasing
+    - url/mention/hashtag removal
+    - emoji preservation simplified (converts common emojis like :), :( into words) optional
+    - punctuation removal (keep apostrophes handled later)
+    - collapse multiple spaces
+    """
+    if not isinstance(text, str):
+        return ""
+
+    text = text.lower()
+
+    # Replace common emoticons with words (simple)
+    emoticon_map = {
+        r":\)": " happy_emoticon ",
+        r":-\)": " happy_emoticon ",
+        r":\(": " sad_emoticon ",
+        r":-\(": " sad_emoticon ",
+        r":d": " happy_emoticon ",
+        r";\)": " wink_emoticon ",
+    }
+    for pat, repl in emoticon_map.items():
+        text = re.sub(pat, repl, text)
+
+    # remove URLs and user mentions
+    text = re.sub(r"http\S+|www\S+|https\S+", " ", text)
+    text = re.sub(r"@\w+", " ", text)
+    # keep hashtags text only (remove #)
+    text = re.sub(r"#", " ", text)
+
+    # separate punctuation slightly (optional)
+    text = re.sub(r"[^0-9a-zA-Z\s']", " ", text)
+
+    # collapse spaces
+    text = re.sub(r"\s+", " ", text).strip()
+
+    return text
+
+
+def handle_negations(tokens: List[str]) -> List[str]:
+    """
+    Simple negation-handling: when a negation token is found, append "_NEG" to subsequent words
+    until punctuation or a short window ends. This helps a linear model capture polarity flips.
+    """
+    out = []
+    negated = False
+    window = 0
+    for tok in tokens:
+        if tok in NEGATION_TOKENS:
+            negated = True
+            window = 3  # number of tokens to mark after negation (heuristic)
+            out.append(tok)
+            continue
+        if negated and window > 0:
+            out.append(tok + "_NEG")
+            window -= 1
+            if window == 0:
+                negated = False
+        else:
+            out.append(tok)
+    return out
+
+
+def preprocess_text_for_model(text: str, remove_stopwords: bool = True) -> str:
+    """
+    Full preprocessing:
+      - basic cleaning,
+      - tokenization,
+      - negation handling,
+      - optional stopword removal,
+      - returns space-joined processed string suitable for TF-IDF or classic models.
+    """
+    cleaned = simple_clean_text(text)
+    tokens = word_tokenize(cleaned)
+    tokens = [t for t in tokens if t.strip()]
+    if remove_stopwords:
+        tokens = [t for t in tokens if t not in STOPWORDS or t.endswith("_NEG")]
+    tokens = handle_negations(tokens)
+    return " ".join(tokens)
+
+
+# ---------- Dataset loading helper ----------
+def load_csv_dataset(csv_path: str, text_col: str = "text", label_col: str = "label",
+                     sample_frac: Optional[float] = None) -> pd.DataFrame:
+    """
+    Loads a CSV file having at least `text_col` and `label_col`.
+    label_col should be categorical (e.g., 'positive'/'negative' or 1/0).
+    If sample_frac provided, sample that fraction to speed up prototyping.
+    """
+    df = pd.read_csv(csv_path)
+    assert text_col in df.columns, f"CSV must contain column {text_col}"
+    assert label_col in df.columns, f"CSV must contain column {label_col}"
+    if sample_frac:
+        df = df.sample(frac=sample_frac, random_state=42).reset_index(drop=True)
+    df[text_col] = df[text_col].astype(str)
+    df = df.dropna(subset=[text_col, label_col])
+    return df[[text_col, label_col]].rename(columns={text_col: "text", label_col: "label"})
+
+
+# ---------- Modeling pipeline: TF-IDF + LinearSVC ----------
+@dataclass
+class SentimentModel:
+    pipeline: Pipeline
+    vectorizer: TfidfVectorizer
+    classifier: LinearSVC
+
+    def predict(self, texts: List[str]) -> List:
+        return self.pipeline.predict(texts)
+
+    def save(self, path: str):
+        joblib.dump(self.pipeline, path)
+
+    @classmethod
+    def load(cls, path: str):
+        pipe = joblib.load(path)
+        # cannot easily extract nested sklearn objects robustly here; return container wrapper
+        return cls(pipeline=pipe, vectorizer=None, classifier=None)
+
+
+def train_tfidf_svm(df: pd.DataFrame,
+                    preprocess: bool = True,
+                    test_size: float = 0.2,
+                    random_state: int = 42,
+                    do_grid_search: bool = False) -> Tuple[SentimentModel, pd.DataFrame]:
+    """
+    Train a TF-IDF + LinearSVC pipeline. Returns the model wrapper and test dataframe with preds.
+    """
+    if preprocess:
+        df["text_proc"] = df["text"].apply(preprocess_text_for_model)
+    else:
+        df["text_proc"] = df["text"]
+
+    X = df["text_proc"].values
+    y = df["label"].values
+
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=test_size,
+                                                        stratify=y, random_state=random_state)
+
+    vectorizer = TfidfVectorizer(ngram_range=(1, 2), max_features=50000)
+    clf = LinearSVC()
+
+    pipeline = Pipeline([("tfidf", vectorizer), ("clf", clf)])
+
+    if do_grid_search:
+        print("Running grid search (this will take time)...")
+        param_grid = {
+            "tfidf__max_df": [0.8, 0.9, 1.0],
+            "tfidf__min_df": [1, 2],
+            "clf__C": [0.01, 0.1, 1.0]
+        }
+        gs = GridSearchCV(pipeline, param_grid, cv=3, n_jobs=-1, verbose=1)
+        gs.fit(X_train, y_train)
+        pipeline = gs.best_estimator_
+        print("Best params:", gs.best_params_)
+    else:
+        pipeline.fit(X_train, y_train)
+
+    preds = pipeline.predict(X_test)
+
+    print("Evaluation on test set:")
+    print(classification_report(y_test, preds))
+    print("Confusion matrix:")
+    print(confusion_matrix(y_test, preds))
+    print("Accuracy:", accuracy_score(y_test, preds))
+
+    model = SentimentModel(pipeline=pipeline, vectorizer=vectorizer, classifier=clf)
+    # Prepare a small test result df
+    test_df = pd.DataFrame({"text": X_test, "label": y_test, "pred": preds})
+    return model, test_df
+
+
+# ---------- Optional: Transformer fine-tuning template (Hugging Face) ----------
+def transformer_finetune_template(csv_train: str,
+                                  csv_val: Optional[str] = None,
+                                  text_col: str = "text",
+                                  label_col: str = "label",
+                                  model_checkpoint: str = "distilbert-base-uncased",
+                                  output_dir: str = "./hf_sentiment_model",
+                                  num_train_epochs: int = 2,
+                                  per_device_train_batch_size: int = 8):
+    """
+    Template showing steps to fine-tune a transformer with Hugging Face's `datasets` and `transformers`.
+    This function is a guide — it will not run unless you have transformers, datasets, and a GPU / internet.
+    """
+
+    try:
+        from datasets import load_dataset, Dataset
+        from transformers import AutoTokenizer, AutoModelForSequenceClassification, TrainingArguments, Trainer
+        import evaluate
+    except Exception:
+        print("Transformers/Datasets not installed. Install with:\n"
+              "  pip install transformers datasets accelerate evaluate sentencepiece")
+        return
+
+    # Load CSV(s)
+    train_ds = load_dataset("csv", data_files=csv_train)["train"]
+    if csv_val:
+        val_ds = load_dataset("csv", data_files=csv_val)["train"]
+    else:
+        train_ds = train_ds.train_test_split(test_size=0.1)
+        val_ds = train_ds["test"]
+        train_ds = train_ds["train"]
+
+    # map labels to integers if necessary
+    labels = sorted(list(set(train_ds[label_col].tolist())))
+    label2id = {l: i for i, l in enumerate(labels)}
+    id2label = {i: l for l, i in label2id.items()}
+
+    def map_label(ex):
+        ex["label"] = label2id[ex[label_col]]
+        return ex
+
+    train_ds = train_ds.map(map_label)
+    val_ds = val_ds.map(map_label)
+
+    # Tokenizer and model
+    tokenizer = AutoTokenizer.from_pretrained(model_checkpoint)
+    model = AutoModelForSequenceClassification.from_pretrained(model_checkpoint, num_labels=len(labels),
+                                                               id2label=id2label, label2id=label2id)
+
+    def preprocess_fn(ex):
+        return tokenizer(ex[text_col], truncation=True, padding="max_length", max_length=128)
+
+    train_enc = train_ds.map(preprocess_fn, batched=True)
+    val_enc = val_ds.map(preprocess_fn, batched=True)
+
+    # metrics
+    metric = evaluate.load("accuracy")
+
+    def compute_metrics(eval_pred):
+        logits, labels = eval_pred
+        preds = np.argmax(logits, axis=-1)
+        return metric.compute(predictions=preds, references=labels)
+
+    training_args = TrainingArguments(
+        output_dir=output_dir,
+        evaluation_strategy="epoch",
+        save_strategy="epoch",
+        num_train_epochs=num_train_epochs,
+        per_device_train_batch_size=per_device_train_batch_size,
+        per_device_eval_batch_size=per_device_train_batch_size,
+        logging_steps=50,
+        push_to_hub=False,
+        load_best_model_at_end=True,
+        metric_for_best_model="accuracy"
+    )
+
+    trainer = Trainer(
+        model=model,
+        args=training_args,
+        train_dataset=train_enc,
+        eval_dataset=val_enc,
+        tokenizer=tokenizer,
+        compute_metrics=compute_metrics,
+    )
+
+    trainer.train()
+    trainer.save_model(output_dir)
+    print(f"Transformer fine-tuned model saved to {output_dir}")
+
+
+# ---------- Example usage (main) ----------
+def main_example():
+    """
+    Example workflow using a CSV with columns 'text' and 'label'.
+    Replace 'example.csv' with your dataset (Kaggle Sentiment140, Amazon reviews CSV, etc.)
+    """
+    # 1) Optional: extract the uploaded PDFs into a CSV corpus
+    pdf_paths = [
+        "/mnt/data/Sentiment Analysis RP1.pdf",
+        "/mnt/data/Sentiment Analysis RP2.pdf",
+        "/mnt/data/Sentiment Analysis RP3.pdf",
+        "/mnt/data/Sentiment Analysis RP4.pdf",
+    ]
+    # If you want to extract and inspect plaintext from the uploaded research papers:
+    # build_dataset_from_pdfs(pdf_paths, out_csv="extracted_papers.csv")
+
+    # 2) Load a pre-labelled CSV for training (user must provide)
+    # The CSV must have columns 'text' and 'label' (label can be strings like 'positive'/'negative')
+    csv_path = "example_sentiment_dataset.csv"
+    if not os.path.exists(csv_path):
+        print(f"CSV dataset {csv_path} not found. Create a CSV with columns 'text' and 'label' and rerun.")
+        return
+
+    df = load_csv_dataset(csv_path, text_col="text", label_col="label", sample_frac=1.0)
+    print("Dataset size:", len(df))
+
+    # 3) Train baseline
+    model, test_df = train_tfidf_svm(df, preprocess=True, test_size=0.2, do_grid_search=False)
+
+    # 4) Save model
+    model_path = "tfidf_svm_sentiment.joblib"
+    print("Saving model to", model_path)
+    model.save(model_path)
+
+    # 5) Example predict
+    examples = [
+        "I loved the product, it works great!",
+        "Terrible service. I will never buy again.",
+        "Not bad, but could be improved."
+    ]
+    # preprocess examples the same way
+    examples_proc = [preprocess_text_for_model(t) for t in examples]
+    preds = model.predict(examples_proc)
+    for t, p in zip(examples, preds):
+        print(f"> {t}  => {p}")
+
+
+if __name__ == "__main__":
+    # To run the example pipeline, make sure you have a CSV named 'example_sentiment_dataset.csv'
+    # with columns 'text' and 'label' in the current folder.
+    main_example()
